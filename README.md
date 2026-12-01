@@ -1,101 +1,228 @@
-# Battery Health Dashboard
+# Battery Risk & Fleet Dashboard
 
-A live, read-only dashboard showing battery risk status (Critical /
-Resolved / Healthy) for the Dhaara Smart and Dhaara Connect fleet,
-based on Error Code 14 patterns -- reads directly from your
-PostgreSQL database, no data copying or manual export needed.
+A live, read-only web dashboard that monitors the battery health of a large fleet of IoT devices. It reads device telemetry straight from PostgreSQL, applies a rule-based risk classification, and shows every device's status in a filterable table, with a JSON API for other tools.
 
-## Before you run this
+Built during my software internship to help a support team find failing devices early, instead of waiting for customers to report them.
 
-**Ask for a read-only database credential.** This app never writes
-to the database -- every query is a plain `SELECT` -- but it's still
-good practice to run it with a database user that has no write
-permission at all, rather than reusing a personal login. Worth a
-quick ask to whoever manages `dhaara_live_architecture`.
+> **Note:** this is a rule-based monitoring system, not a machine-learning model. A predictive ML layer is on the roadmap (see [Roadmap](#roadmap)).
 
-## Setup
+---
 
-1. Install dependencies:
+## Screenshots
+
+| Overview | Critical (Dead Battery) filter | Surveillance (aging) filter |
+|---|---|---|
+| ![Overview](docs/screenshots/overview.png) | ![Dead battery view](docs/screenshots/critical-dead.png) | ![Surveillance view](docs/screenshots/surveillance.png) |
+
+---
+
+## Features
+
+- **Six-level risk classification** for every device, computed live in SQL
+- **Summary cards** showing how many devices fall in each status
+- **Filterable table** with serial number, device type, years in the field, error count, last error, last transmission and signal strength (RSSI)
+- **JSON API** at `/api/battery-risk-status` for dashboards, scripts or alerts
+- **Read-only by design:** every query is a plain `SELECT`, nothing is ever written to the database
+- **Timezone-aware display:** database timestamps are stored in UTC and shown in IST
+- **Clear failure handling:** missing credentials or an unreachable database show a readable error instead of crashing
+- **Rotating log files** for debugging and auditing
+
+---
+
+## How the classification works
+
+Each device gets exactly one status. The rules are checked in this order, and the first match wins.
+
+| Priority | Status | Rule |
+|---|---|---|
+| 1 | **Critical (Ongoing)** | Error code 14 was reported in the last 7 days |
+| 2 | **Critical (Dead Battery)** | Error 14 in the last 180 days, device silent for more than 72 hours, and its last signal was **good** |
+| 3 | **Warning (Signal Loss)** | Same as above, but the last signal was weak (-101 dBm or lower) or unknown, so the device may just be offline |
+| 4 | **Resolved** | Had error 14 in the past, none recently |
+| 5 | **Surveillance (2.5+ Yrs)** | No errors yet, but installed 30 or more months ago, so it is nearing typical battery end of life |
+| 6 | **Healthy** | Everything else |
+
+**Why the signal check matters:** a device that goes silent could have a dead battery *or* just a bad network connection. Checking the last signal strength separates the two, so the team doesn't send a technician to a device that only needs better coverage.
+
+**Other details**
+- Errors only count **after** the device's installation date (or dispatch date if installation is missing), so factory-test noise is ignored.
+- Heartbeat data is taken from the last 30 days of diagnostic telemetry.
+- Messy date formats in the source data (`DD/MM/YYYY` and `YYYY-MM-DD`) are cleaned inside the query.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    DB[(PostgreSQL)] -->|SELECT only| Q[db.py: detection query]
+    CFG[.env + config.py] --> Q
+    Q --> A[app.py: Flask routes]
+    A -->|HTML| UI[Dashboard UI]
+    A -->|JSON| API[/api/battery-risk-status]
+    A --> L[logger_setup.py: rotating logs]
+```
+
+### Project structure
+
+```
+.
+├── app.py              # Flask routes (dashboard + JSON API), UTC to IST conversion, sorting
+├── config.py           # Loads DB settings from .env, holds tunable detection thresholds
+├── db.py               # Read-only database access and the risk-classification SQL
+├── logger_setup.py     # Console + rotating file logging
+├── templates/
+│   └── dashboard.html  # Dashboard UI (summary cards, filters, table)
+├── requirements.txt
+├── .env.example        # Template for your database settings
+└── .gitignore
+```
+
+---
+
+## Tech stack
+
+- **Python 3**, **Flask** for the web app and API
+- **PostgreSQL** with **psycopg2** for data access
+- **SQL** (CTEs and window functions) for the classification logic
+- **Jinja2 + HTML/CSS/JavaScript** for the UI
+- **python-dotenv** for configuration
+
+---
+
+## Getting started
+
+### Prerequisites
+- Python 3.10 or newer
+- Network access to a PostgreSQL database with the expected tables (device registry, installation records, error telemetry and diagnostic telemetry)
+- A **read-only** database user (strongly recommended; the app never needs write access)
+
+### Setup
+
+1. Clone the repo and open the folder:
+   ```bash
+   git clone https://github.com/likith2804/Battery-Dashboard.git
+   cd Battery-Dashboard
+   ```
+
+2. (Optional) create a virtual environment:
+   ```bash
+   python -m venv venv
+   # Windows PowerShell
+   venv\Scripts\Activate.ps1
+   # macOS / Linux
+   source venv/bin/activate
+   ```
+
+3. Install dependencies:
    ```bash
    pip install -r requirements.txt
    ```
 
-2. Copy `.env.example` to `.env` and fill in your real database
-   connection details:
+4. Create your environment file and fill in your own values:
    ```bash
-   cp .env.example .env
+   cp .env.example .env        # Windows PowerShell: copy .env.example .env
    ```
-   Then edit `.env` with the actual host, port, database name,
-   username, and password. **Never commit `.env` to git, never paste
-   it into chat/Slack/email** -- it's already in `.gitignore` so a
-   normal `git add .` won't pick it up, but worth double-checking.
+   ```
+   DB_HOST=your-database-host
+   DB_PORT=5432
+   DB_NAME=your_database_name
+   DB_USER=your_read_only_user
+   DB_PASSWORD=your_password
+   ```
+   `.env` is listed in `.gitignore` and must never be committed.
 
-3. Run it:
+5. Run the app:
    ```bash
    python app.py
    ```
 
-4. Open **http://localhost:5000** in a browser.
+6. Open **http://localhost:5000**.
 
-## What it shows
+> If the page shows "Could not connect to the database" with `timeout expired`, your network is not allowed to reach the database server (firewall, IP allow-list or VPN). That is a network setting, not a code problem.
 
-- Summary cards: how many devices are Critical (errored in the last
-  7 days), Resolved (had an issue, stopped), and Healthy.
-- A filterable table of every device with its status, error count,
-  and last error date.
-- A JSON API at `/api/battery-risk-status` for anything else that
-  needs this data programmatically.
+---
 
-## Current scope -- read before showing this to anyone
+## Configuration
 
-This is v1, built on your manager's explicit direction to start with
-error-code-14 only and fine-tune from there. Known limitations:
+Detection thresholds live in `config.py` and can be changed without touching the SQL.
 
-1. **Only covers Dhaara Smart and Dhaara Connect devices (~82% of
-   the fleet, ~15,900 of ~19,500 total).** Dhaara Digital, Dhaara
-   Wired, Dhaara Pulse Lite, and Flowmeter devices are NOT included
-   -- they don't appear in the `telemetry_error` table at all, and
-   where their data actually lives hasn't been confirmed yet. This
-   dashboard will not show a device from those types even if it's
-   having real problems -- it simply doesn't have data for them.
-2. **No device age or battery-replacement logic yet** -- deferred
-   per your manager's direction to validate error-14 detection
-   first. `backend_device.replaced_device` and `warranty_start_date`
-   / `products.date_of_installation` are the fields to build this on
-   when that's the next priority.
-3. **"Critical" = errored in the last 7 days** is a simple, tunable
-   starting definition (see `ONGOING_WINDOW_DAYS` in `config.py`),
-   not the more sophisticated baseline-deviation approach discussed
-   earlier -- intentionally simple for v1, easy to change later.
-4. **Every device with error-14 in the lookback window is currently
-   treated the same weight** -- a device with 1 error and a device
-   with 1,726 errors (like FM8091 in the real data) both just show
-   up as "Critical." The `total_error14_count` column is there for
-   exactly this -- worth sorting/highlighting by severity as a next
-   refinement.
+| Setting | Default | Meaning |
+|---|---|---|
+| `DEVICE_TYPES_IN_SCOPE` | two device models | Which device types are monitored |
+| `ONGOING_WINDOW_DAYS` | 7 | An error within this many days means "Critical (Ongoing)" |
+| `SILENT_THRESHOLD_HOURS` | 72 | No transmission for this long means the device is silent |
+| `POOR_RSSI_THRESHOLD` | -101 dBm | At or below this, the signal counts as weak or unstable |
 
-## Architecture
+---
 
-```
-config.py        Environment-based DB config + tunable detection
-                  parameters (device types in scope, time windows).
-db.py             Read-only database access. Contains the exact
-                  detection query validated in pgAdmin.
-app.py            Flask routes: dashboard UI + JSON API.
-logger_setup.py   Logging to console + rotating file (logs/).
-templates/
-  dashboard.html  The UI itself.
+## API
+
+`GET /api/battery-risk-status`
+
+```json
+{
+  "generated_at": "2026-12-01T15:23:00",
+  "total": 3,
+  "summary": {
+    "Critical (Ongoing)": 1,
+    "Critical (Dead Battery)": 1,
+    "Healthy": 1
+  },
+  "devices": [
+    {
+      "serial_number": "DEV-0001",
+      "type": "Model A",
+      "status": "Critical (Ongoing)",
+      "years_in_field": 3.2,
+      "total_error14_count": 22,
+      "last_error_day": "2026-11-27T00:00:00",
+      "last_transmission": "2026-11-30T00:01:00",
+      "last_rssi": -81
+    }
+  ]
+}
 ```
 
-## Note on testing
+*(Example values are made up for illustration.)*
 
-This was tested end-to-end with realistic mock data (Flask test
-client, verified both the dashboard HTML and JSON API render
-correctly, and that missing/wrong credentials produce a clear error
-message instead of crashing). **It has not been tested against the
-real database** -- I don't have network access to your AWS-hosted
-Postgres instance from where this was built. The SQL query itself
-is unchanged from the version you already validated manually in
-pgAdmin, so the logic should be sound, but the actual live
-connection is the one thing to verify first when you run this for
-real.
+---
+
+## Security and design decisions
+
+- **Read-only access:** no `INSERT`, `UPDATE` or `DELETE` anywhere in the code.
+- **Parameterized queries:** thresholds are passed as query parameters, not pasted into SQL strings.
+- **Secrets stay out of git:** credentials come from environment variables, and `.env` and logs are ignored.
+- **Fail fast on bad config:** missing settings raise a clear error at request time.
+
+---
+
+## Known limitations
+
+- **Rule-based only.** It flags problems that already show up in the data and does not predict future failures.
+- **Silent devices with no errors are not flagged.** A device that has never reported error 14 and has stopped transmitting is classified as Surveillance or Healthy, because the silence check only applies to devices that had a recent error.
+- **`ERROR_LOOKBACK_DAYS` in `config.py` is not wired into the query yet.** The 180-day window is currently fixed inside the SQL.
+- **Covers only the configured device types.** Other device families are not included.
+- **Missing install dates** show as "Unknown" years in the field, and those devices can't be placed in the aging (Surveillance) category.
+- **No caching.** The query runs on every page load.
+- **No automated tests yet.**
+- **`debug=True` is for local use only.** Use a production server (for example Gunicorn or Waitress) for real deployments.
+
+---
+
+## Roadmap
+
+- [ ] Train an ML model (for example gradient boosting) to predict which devices will fail in the next 30 days, using error counts, signal trends and device age, and compare it against this rule-based baseline
+- [ ] Flag silent devices that never reported an error
+- [ ] Wire `ERROR_LOOKBACK_DAYS` into the SQL
+- [ ] Add result caching or a materialized view
+- [ ] Add a demo mode with synthetic data so the project runs without database access
+- [ ] Add unit tests and CI
+- [ ] Add severity sorting (a device with 1 error and one with 1,000 errors are currently treated the same way)
+
+---
+
+## Author
+
+**Likith**, B.Tech Computer Science student and software intern.
+GitHub: [@likith2804](https://github.com/likith2804)
